@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>簡易 Line 貼圖切割去背工具 (OMG)</title>
+<link rel="manifest" href="manifest.json">
+    <link rel="apple-touch-icon" href="icon.png">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="theme-color" content="#00B900">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
+    <style>
+        body { font-family: "Microsoft JhengHei", sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; background: #f0f2f5; }
+        .controls { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); margin-bottom: 20px; }
+        .grid-preview { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 20px; }
+        .sticker-item { border: 1px solid #ddd; background: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect width="5" height="5" fill="%23eee"/><rect x="5" y="5" width="5" height="5" fill="%23eee"/></svg>'); }
+        .sticker-item canvas { width: 100%; display: block; }
+        button { background: #00B900; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; font-size: 16px; }
+        button:hover { background: #009900; }
+        button:disabled { background: #ccc; cursor: not-allowed; }
+        label { display: block; margin-bottom: 10px; }
+        input[type="number"], input[type="color"] { padding: 5px; }
+    </style>
+</head>
+<script>
+        // 註冊 Service Worker
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('./sw.js')
+                .then(() => console.log('App 準備就緒'))
+                .catch((err) => console.log('App 啟動失敗', err));
+        }
+    </script>
+<body>
+
+    <h1>Line 貼圖自動化助手 (OMG)</h1>
+    <p>上傳一張包含 4x3 網格的大圖 (例如 AI 生成圖)，將自動切割並去背。</p>
+
+    <div class="controls">
+        <label>
+            1. 選擇圖片：
+            <input type="file" id="uploadInput" accept="image/*">
+        </label>
+        
+        <label>
+            2. 去背設定 (目標顏色)：
+            <input type="color" id="targetColor" value="#00FF00"> 
+            容許值(Tolerance): <input type="number" id="tolerance" value="100" min="0" max="255">
+        </label>
+
+        <button id="processBtn" disabled>開始處理並下載 ZIP</button>
+        <span id="status" style="margin-left: 10px; color: #666;"></span>
+    </div>
+
+    <div id="previewContainer" class="grid-preview">
+        </div>
+
+    <script>
+        const uploadInput = document.getElementById('uploadInput');
+        const processBtn = document.getElementById('processBtn');
+        const previewContainer = document.getElementById('previewContainer');
+        const targetColorInput = document.getElementById('targetColor');
+        const toleranceInput = document.getElementById('tolerance');
+        const statusSpan = document.getElementById('status');
+
+        let originalImage = null;
+
+        // 1. 監聽圖片上傳
+        uploadInput.addEventListener('change', function(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(event) {
+                originalImage = new Image();
+                originalImage.onload = function() {
+                    statusSpan.textContent = `圖片載入成功: ${originalImage.width}x${originalImage.height}`;
+                    processBtn.disabled = false;
+                    generatePreview(); // 顯示原始切割預覽
+                };
+                originalImage.src = event.target.result;
+            };
+            reader.readAsDataURL(file);
+        });
+
+        // 2. 處理與下載按鈕
+        processBtn.addEventListener('click', async function() {
+            if (!originalImage) return;
+            statusSpan.textContent = "處理中...";
+            
+            const zip = new JSZip();
+            const cols = 4;
+            const rows = 3;
+            const cellWidth = originalImage.width / cols;
+            const cellHeight = originalImage.height / rows;
+
+            // 用於去背的設定
+            const targetHex = targetColorInput.value;
+            const targetRGB = hexToRgb(targetHex);
+            const tolerance = parseInt(toleranceInput.value);
+
+            // 遍歷 3列 4行
+            let count = 1;
+            for (let r = 0; r < rows; r++) {
+                for (let c = 0; c < cols; c++) {
+                    // 建立一個臨時 Canvas 來處理單張貼圖
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 370;  // Line 貼圖建議尺寸 (可自訂或依照原比例)
+                    canvas.height = 320; 
+                    const ctx = canvas.getContext('2d');
+
+                    // A. 切割：從大圖剪下對應區域，並縮放到 370x320
+                    ctx.drawImage(
+                        originalImage, 
+                        c * cellWidth, r * cellHeight, cellWidth, cellHeight, // 來源座標與尺寸
+                        0, 0, canvas.width, canvas.height // 目標座標與尺寸
+                    );
+
+                    // B. 去背：處理像素
+                    removeBackground(ctx, canvas.width, canvas.height, targetRGB, tolerance);
+
+                    // C. 加入 ZIP
+                    // 將 Canvas 轉為 Blob
+                    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+                    const fileName = `${String(count).padStart(2, '0')}.png`;
+                    zip.file(fileName, blob);
+                    
+                    count++;
+                }
+            }
+
+            // 下載 ZIP
+            zip.generateAsync({type:"blob"}).then(function(content) {
+                saveAs(content, "line_stickers.zip");
+                statusSpan.textContent = "下載完成！";
+            });
+        });
+
+        // 輔助函式：產生預覽 (不下載，僅顯示在畫面上)
+        function generatePreview() {
+            previewContainer.innerHTML = '';
+            const cols = 4;
+            const rows = 3;
+            const cellWidth = originalImage.width / cols;
+            const cellHeight = originalImage.height / rows;
+
+            for (let r = 0; r < rows; r++) {
+                for (let c = 0; c < cols; c++) {
+                    const div = document.createElement('div');
+                    div.className = 'sticker-item';
+                    const canvas = document.createElement('canvas');
+                    canvas.width = cellWidth;
+                    canvas.height = cellHeight;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(originalImage, c * cellWidth, r * cellHeight, cellWidth, cellHeight, 0, 0, cellWidth, cellHeight);
+                    div.appendChild(canvas);
+                    previewContainer.appendChild(div);
+                }
+            }
+        }
+
+        // 核心演算法：去背 (Green Screen Removal)
+        function removeBackground(ctx, width, height, targetRGB, tolerance) {
+            const imageData = ctx.getImageData(0, 0, width, height);
+            const data = imageData.data;
+
+            for (let i = 0; i < data.length; i += 4) {
+                const r = data[i];
+                const g = data[i + 1];
+                const b = data[i + 2];
+
+                // 計算與目標顏色的歐幾里得距離 (Euclidean distance)
+                const distance = Math.sqrt(
+                    Math.pow(r - targetRGB.r, 2) +
+                    Math.pow(g - targetRGB.g, 2) +
+                    Math.pow(b - targetRGB.b, 2)
+                );
+
+                // 如果距離在容許範圍內，將 Alpha (透明度) 設為 0
+                if (distance < tolerance) {
+                    data[i + 3] = 0; 
+                }
+            }
+            ctx.putImageData(imageData, 0, 0);
+        }
+
+        function hexToRgb(hex) {
+            const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+            return result ? {
+                r: parseInt(result[1], 16),
+                g: parseInt(result[2], 16),
+                b: parseInt(result[3], 16)
+            } : { r: 0, g: 255, b: 0 };
+        }
+    </script>
+</body>
+</html>
